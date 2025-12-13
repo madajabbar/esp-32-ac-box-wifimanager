@@ -1106,7 +1106,3 @@ Jika Anda menemukan bugs atau memiliki pertanyaan:
 ---
 
 **⭐ Jika proyek ini bermanfaat, jangan lupa beri star!**
-
----
-
-*README ini dibuat dengan sangat detail untuk memudahkan setup, konfigurasi, dan troubleshooting sistem AC-Box WiFi Manager.*

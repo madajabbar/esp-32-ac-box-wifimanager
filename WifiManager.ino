@@ -17,6 +17,8 @@
 
 // --- Konstanta ---
 const char* DEVICE_NAME = "ac-box";
+const char* PREFERENCES_NAMESPACE = "acbox_config"; // Gunakan namespace yang konsisten
+const char* PREFERENCES_DISCONNECT_FLAG = "needs_setup"; // Key baru untuk flag
 const int MAX_HISTORY_ENTRIES = 50; // Maksimal jumlah entri riwayat disimpan
 const int DOOR_OPEN_DURATION_MS = 5000; // Durasi kunci terbuka dalam milidetik (5 detik)
 
@@ -204,38 +206,85 @@ void clearAccessHistory() {
 }
 
 // --- Fungsi Setup WiFiManager ---
-void setupWiFiManager() {
+void setupWiFiManager(bool forceSetup) {
   WiFiManager wm;
-  // Opsi opsional: Nonaktifkan konfigurasi parameter tambahan
-  // wm.setShowStaticFields(false);
-  // wm.setConfigPortalTimeout(180); // Timeout 3 menit jika tidak diatur
 
   Serial.println("Memulai WiFiManager...");
   // wm.setDebugOutput(true); // Hidupkan jika perlu debug
-  if (!wm.autoConnect("AC-Box_Setup")) {
-    Serial.println("Gagal terhubung atau timeout konfigurasi. Me-reboot...");
-    delay(3000);
-    ESP.restart();
+
+  if (forceSetup) {
+    Serial.println("Mode Setup Paksa: Mengabaikan kredensial lama dan langsung ke captive portal.");
+    // Atur agar tidak mencoba koneksi otomatis
+    wm.setBreakAfterConfig(true); // Hentikan setelah konfigurasi
+    // Atau, atur agar *tidak* mencoba autoConnect, langsung ke portal
+    // Cara lain: Gunakan wm.startConfigPortal() secara manual
+    // Tapi, kombinasi setBreakAfterConfig dan autoConnect juga bisa bekerja
+    // dengan menunggu timeout yang sangat cepat jika tidak ada koneksi sebelumnya.
+    // wm.setConnectTimeout(1); // Coba koneksi hanya 1 detik, lalu ke portal
+    // wm.setConfigPortalTimeout(180); // Atur timeout portal jika diperlukan
+
+    // Pendekatan paling kuat: Gunakan startConfigPortal secara manual
+    // Ini akan *langsung* memulai portal konfigurasi, mengabaikan koneksi otomatis.
+    // wm.startConfigPortal("AC-Box_Setup"); // Ini akan blokir eksekusi sampai konfigurasi selesai
+    // return; // Keluar dari fungsi jika menggunakan startConfigPortal
+
+    // Pendekatan kombinasi: Gunakan autoConnect, tapi dengan setup yang memaksa portal
+    // Karena setBreakAfterConfig diaktifkan, jika tidak ada koneksi baru yang dimasukkan,
+    // atau jika koneksi lama gagal sangat cepat, portal harus muncul.
+    // Namun, sepertinya ESP32 masih bisa "ingat" cukup untuk mencoba reconnect cepat.
+
+    // Solusi terbaik: Gunakan startConfigPortal secara manual jika forceSetup
+    // Kita akan gunakan pendekatan ini.
+    Serial.println("Memulai captive portal secara manual...");
+    if(wm.startConfigPortal("AC-Box_Setup")) { // Nama AP saat setup paksa
+        Serial.println("Captive portal selesai. Terhubung ke: " + WiFi.SSID());
+    } else {
+        Serial.println("Gagal di captive portal atau timeout.");
+        // Bisa di-reboot lagi jika gagal
+        delay(3000);
+        ESP.restart();
+    }
+  } else {
+    // Mode normal: Coba autoConnect seperti biasa
+    Serial.println("Mencoba terhubung ke jaringan Wi-Fi...");
+    unsigned long startTime = millis();
+    bool connectionResult = wm.autoConnect("AC-Box_Setup");
+    unsigned long endTime = millis();
+    unsigned long connectionTime = endTime - startTime;
+
+    if (!connectionResult) {
+        Serial.println("Gagal terhubung atau timeout konfigurasi dalam " + String(connectionTime) + " ms. Me-reboot...");
+        delay(3000);
+        ESP.restart();
+    } else {
+        Serial.println("Terhubung ke WiFi: " + WiFi.SSID() + " dalam " + String(connectionTime) + " ms.");
+    }
   }
-  Serial.println("Terhubung ke WiFi: " + WiFi.SSID());
 }
 
 // --- Setup (Dieksekusi Sekali) ---
 void setup() {
   Serial.begin(115200);
   pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, LOW); // Pastikan relay mati (kunci tertutup) saat startup
-  closeDoor(); // Inisialisasi status
+  digitalWrite(RELAY_PIN, LOW);
+  closeDoor();
 
   // Inisialisasi Preferences
-  preferences.begin("acbox_log", false); // Nama namespace "acbox_log"
+  preferences.begin(PREFERENCES_NAMESPACE, false); // Gunakan namespace yang konsisten
 
+  // Baca flag apakah perlu setup ulang
+  bool needsSetup = preferences.getBool(PREFERENCES_DISCONNECT_FLAG, false);
+
+  // Setup WiFi - Berikan parameter yang benar
+  setupWiFiManager(needsSetup); // <-- Berikan nilai 'needsSetup' (true atau false)
+
+  // Hapus flag setelah digunakan (jika ditemukan dan bernilai true)
+  if (needsSetup) {
+    preferences.putBool(PREFERENCES_DISCONNECT_FLAG, false);
+  }
   // Baca counter ID dari preferences untuk persistensi (opsional, jika ingin ID terus meningkat setelah restart)
   accessIdCounter = preferences.getULong("access_id_counter", 0);
   Serial.println("Access ID Counter dimulai dari: " + String(accessIdCounter));
-
-  // Setup WiFi
-  setupWiFiManager();
 
   // Setup mDNS
   if (MDNS.begin(DEVICE_NAME)) {
@@ -360,15 +409,32 @@ void setup() {
   // Endpoint untuk menghapus riwayat di ESP32
   server.on("/hapus_riwayat", HTTP_GET, [](AsyncWebServerRequest *request) {
     Serial.println("Perintah 'hapus_riwayat' diterima.");
-    clearAccessHistory(); // Hapus riwayat di ESP32
     request->send(200, "text/plain", "Riwayat di ESP32 telah dihapus"); // Kirim konfirmasi
+    clearAccessHistory(); // Hapus riwayat di ESP32
   });
 
   // Server root page (opsional)
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/plain", "Selamat datang di AC-Box!");
   });
+  // Di dalam setup(), tambahkan handler ini:
+  server.on("/disconnect_wifi", HTTP_GET, [](AsyncWebServerRequest *request) {
+    Serial.println("Perintah 'disconnect_wifi' diterima. Menghapus kredensial WiFi dan menandai untuk setup ulang...");
 
+    // 1. Putuskan koneksi WiFi saat ini
+
+    // 3. Kirim respons ke klien SEBELUM me-reboot
+    request->send(200, "text/plain", "WiFi credentials dihapus dan setup ulang ditandai. ESP32 akan reboot dalam beberapa detik...");
+
+    WiFi.disconnect(true); // Hapus kredensial dari NVS
+
+    // 2. Setel flag di preferences bahwa setup ulang diperlukan
+    preferences.putBool(PREFERENCES_DISCONNECT_FLAG, true); // Simpan flag
+    // 4. Setelah mengirim respons, baru restart ESP32
+    Serial.println("Kredensial WiFi dihapus dan flag setup ditandai. Me-reboot...");
+    delay(2000); // Beri waktu lebih lama untuk mengirim respons sebelum reboot
+    ESP.restart(); // Restart ESP32
+  });
   server.begin();
   Serial.println("Server Web berjalan di " + WiFi.localIP().toString());
 }
